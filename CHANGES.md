@@ -26,4 +26,5 @@
 - Replaced Guava and Apache Commons code in the library with plain JDK code; `slf4j-api` is now a declared dependency
 - Built against Spring Boot 3.5 and tested against Spring Boot 4.2 (`-Pboot4` profile, also run in CI)
 - Dependency upgrades: Spring Boot 3.5.16, AWS SDK S3 2.59.16, Google Cloud Storage 2.79.0, JSch 2.28.8, KSUID 1.1.6, Jackson 2.23.0
+- CI: `actions/checkout` and `actions/setup-java` upgraded to v4 (v3 runs on a retired runtime)
 - Test and build upgrades: JUnit Jupiter 6.1.3, Mockito 5.25.0, commons-lang3 3.22.0, micrometer-observation-test 1.18.0, Surefire 3.6.1, compiler plugin 3.16.0, JaCoCo 0.8.16, central-publishing plugin 0.12.0
