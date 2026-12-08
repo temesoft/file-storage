@@ -5,7 +5,7 @@
     <modelVersion>4.0.0</modelVersion>
     <groupId>io.github.temesoft</groupId>
     <artifactId>file-storage</artifactId>
-    <version>1.12.0</version>
+    <version>1.14.0</version>
     <name>file-storage</name>
     <description>A file storage library with a simple common interface, flexible IDs, optional data encryption and custom path generation</description>
     <url>https://github.com/temesoft/file-storage</url>
@@ -16,11 +16,10 @@
         <maven.compiler.target>17</maven.compiler.target>
 
         <!-- dependency versions -->
-        <ksuid.version>1.1.5</ksuid.version>
+        <ksuid.version>1.1.6</ksuid.version>
         <spring-boot.version>3.5.16</spring-boot.version>
-        <google-cloud-storage.version>2.54.0</google-cloud-storage.version>
-        <amazon.awssdk.s3.version>2.59.7</amazon.awssdk.s3.version>
-        <google-cloud-storage.version>2.76.0</google-cloud-storage.version>
+        <amazon.awssdk.s3.version>2.59.16</amazon.awssdk.s3.version>
+        <google-cloud-storage.version>2.79.0</google-cloud-storage.version>
         <azure-storage-blob.version>12.32.0</azure-storage-blob.version>
         <jsch.version>2.28.8</jsch.version>
         <hadoop-client.version>3.5.0</hadoop-client.version>
@@ -29,7 +28,7 @@
         <testcontainers.version>1.21.4</testcontainers.version>
         <testcontainers.azure.version>1.21.4</testcontainers.azure.version>
         <assertj.version>3.27.7</assertj.version>
-        <mockito.version>5.24.0</mockito.version>
+        <mockito.version>5.25.0</mockito.version>
         <commons-io.version>2.22.0</commons-io.version>
         <commons-lang3.version>3.22.0</commons-lang3.version>
         <slf4j-api.version>2.0.17</slf4j-api.version>
@@ -226,6 +225,11 @@
             <artifactId>ksuid</artifactId>
             <version>${ksuid.version}</version>
         </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>${slf4j-api.version}</version>
+        </dependency>
 
         <dependency>
             <groupId>org.springframework.boot</groupId>
@@ -362,6 +366,16 @@
             <scope>test</scope>
         </dependency>
     </dependencies>
+
+    <profiles>
+        <!-- Builds and tests against Spring Boot 4: mvn -Pboot4 verify -->
+        <profile>
+            <id>boot4</id>
+            <properties>
+                <spring-boot.version>4.2.0</spring-boot.version>
+            </properties>
+        </profile>
+    </profiles>
 
     <developers>
         <developer>

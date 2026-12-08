@@ -1,9 +1,10 @@
 package com.temesoft.fs.spring;
 
-import com.google.common.collect.Maps;
 import org.springframework.boot.context.properties.ConfigurationProperties;
-import org.springframework.stereotype.Component;
 
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
@@ -13,7 +14,7 @@ import java.util.Properties;
  * Below is an example of possible configurations:
  * <br/>
  * <pre>
- * # Enables actuator endpoint "file-storage" (enabled by default)
+ * # Enables actuator endpoint "filestorage" (enabled by default)
  * app.file-storage.endpoint-enabled=true
  *
  * app.file-storage.instances.widget-mem.type=InMemory
@@ -23,6 +24,8 @@ import java.util.Properties;
  * app.file-storage.instances.widget-mem.id-service=org.some.where.WidgetFileStorageIdService
  * # Optionally additional wrappers can be added. For example for Metrics and Observation
  * app.file-storage.instances.widget-mem.custom-wrappers=com.temesoft.fs.spring.MetricsFileStorageServiceWrapper,com.temesoft.fs.spring.ObservationFileStorageServiceWrapper
+ * # deleteAll() throws unless allowed (disabled by default)
+ * app.file-storage.instances.widget-mem.allow-delete-all=true
  *
  * # Using encryption
  * app.file-storage.instances.trinket-sys.type=System
@@ -45,8 +48,12 @@ import java.util.Properties;
  * app.file-storage.instances.trinket-sftp.sftp.username=username
  * app.file-storage.instances.trinket-sftp.sftp.password=password
  * app.file-storage.instances.trinket-sftp.sftp.root-directory=/tmp/test-file-storage
- * # Additional configuration for jsch sftp (for example "StrictHostKeyChecking=no")
- * app.file-storage.instances.trinket-sftp.sftp.config-properties.StrictHostKeyChecking=no
+ * # known_hosts file used to check the server's host key (recommended over StrictHostKeyChecking=no)
+ * app.file-storage.instances.trinket-sftp.sftp.known-hosts-path=/etc/app/known_hosts
+ * # Timeout for opening the SSH session and the SFTP channel (default 30s)
+ * app.file-storage.instances.trinket-sftp.sftp.connect-timeout=30s
+ * # Additional configuration for jsch sftp
+ * app.file-storage.instances.trinket-sftp.sftp.config-properties.PreferredAuthentications=password
  *
  * # S3 integration uses encryption
  * # S3 integration will require a bean software.amazon.awssdk.services.s3.S3Client
@@ -58,8 +65,10 @@ import java.util.Properties;
  * app.file-storage.instances.trinket-s3.encryption.enabled=true
  * app.file-storage.instances.trinket-s3.encryption.algorithm=AES_GCM_CHUNKED
  * app.file-storage.instances.trinket-s3.encryption.chunk-size=65536
- * app.file-storage.instances.trinket-s3.encryption.key-id=main
- * app.file-storage.instances.trinket-s3.encryption.base64-key=V3dYQjZ2cWJ5QjVyR0t3Y0tVS2N6N0pqZGRxNzR2cVg=
+ * # key-id picks the key for new files; every key listed under keys can read
+ * app.file-storage.instances.trinket-s3.encryption.key-id=2026-12
+ * app.file-storage.instances.trinket-s3.encryption.keys.2026-06=V3dYQjZ2cWJ5QjVyR0t3Y0tVS2N6N0pqZGRxNzR2cVg=
+ * app.file-storage.instances.trinket-s3.encryption.keys.2026-12=bXlOZXdLZXlGb3JEZWNlbWJlcjIwMjZYWFhYWFhYWFg=
  *
  * # GCS integration will require a bean com.google.cloud.storage.Storage
  * app.file-storage.instances.trinket-gcs.type=GCS
@@ -73,23 +82,22 @@ import java.util.Properties;
  * app.file-storage.instances.trinket-azure.bean-qualifier=trinketAzureFileStorage
  * app.file-storage.instances.trinket-azure.entity-class=org.some.where.Trinket
  * app.file-storage.instances.trinket-azure.id-service=org.some.where.TrinketFileStorageIdService
- * app.file-storage.instances.trinket-azure.azure.bucket-name=test-bucket
  *
  * # HDFS integration will require a bean org.apache.hadoop.fs.FileSystem
  * app.file-storage.instances.trinket-hdfs.type=HDFS
  * app.file-storage.instances.trinket-hdfs.bean-qualifier=trinketHdfsFileStorage
  * app.file-storage.instances.trinket-hdfs.entity-class=org.some.where.Trinket
  * app.file-storage.instances.trinket-hdfs.id-service=org.some.where.TrinketFileStorageIdService
- * app.file-storage.instances.trinket-hdfs.azure.bucket-name=test-bucket
+ * # Absolute path all files are stored under (required)
+ * app.file-storage.instances.trinket-hdfs.hdfs.root-path=/data/trinkets
  * </pre>
  */
-@Component
 @ConfigurationProperties(prefix = FileStorageProperties.PREFIX)
 public class FileStorageProperties {
 
     public static final String PREFIX = "app.file-storage";
 
-    private Map<String, FileStorageConfig> instances = Maps.newHashMap();
+    private Map<String, FileStorageConfig> instances = new HashMap<>();
     private boolean endpointEnabled;
 
     public Map<String, FileStorageConfig> getInstances() {
@@ -124,12 +132,14 @@ public class FileStorageProperties {
         private FileStorageOption type;
         private String beanQualifier;
         private List<String> customWrappers;
+        private boolean allowDeleteAll;
         private EncryptionProperties encryption = new EncryptionProperties();
 
         private SystemFileStorageProperties system = new SystemFileStorageProperties();
         private SftpFileStorageProperties sftp = new SftpFileStorageProperties();
         private S3FileStorageProperties s3 = new S3FileStorageProperties();
         private GcsFileStorageProperties gcs = new GcsFileStorageProperties();
+        private HdfsFileStorageProperties hdfs = new HdfsFileStorageProperties();
 
         public String getEntityClass() {
             return entityClass;
@@ -171,6 +181,14 @@ public class FileStorageProperties {
             this.customWrappers = customWrappers;
         }
 
+        public boolean isAllowDeleteAll() {
+            return allowDeleteAll;
+        }
+
+        public void setAllowDeleteAll(final boolean allowDeleteAll) {
+            this.allowDeleteAll = allowDeleteAll;
+        }
+
         public SystemFileStorageProperties getSystem() {
             return system;
         }
@@ -201,6 +219,14 @@ public class FileStorageProperties {
 
         public void setGcs(final GcsFileStorageProperties gcs) {
             this.gcs = gcs;
+        }
+
+        public HdfsFileStorageProperties getHdfs() {
+            return hdfs;
+        }
+
+        public void setHdfs(final HdfsFileStorageProperties hdfs) {
+            this.hdfs = hdfs;
         }
 
         public EncryptionProperties getEncryption() {
@@ -237,6 +263,8 @@ public class FileStorageProperties {
         private String passphrase;
         private String rootDirectory;
         private Properties configProperties = new Properties();
+        private String knownHostsPath;
+        private Duration connectTimeout = Duration.ofSeconds(30);
 
         public String getRemoteHost() {
             return remoteHost;
@@ -301,6 +329,22 @@ public class FileStorageProperties {
         public void setConfigProperties(final Properties configProperties) {
             this.configProperties = configProperties;
         }
+
+        public String getKnownHostsPath() {
+            return knownHostsPath;
+        }
+
+        public void setKnownHostsPath(final String knownHostsPath) {
+            this.knownHostsPath = knownHostsPath;
+        }
+
+        public Duration getConnectTimeout() {
+            return connectTimeout;
+        }
+
+        public void setConnectTimeout(final Duration connectTimeout) {
+            this.connectTimeout = connectTimeout;
+        }
     }
 
     public static class S3FileStorageProperties {
@@ -327,6 +371,18 @@ public class FileStorageProperties {
         }
     }
 
+    public static class HdfsFileStorageProperties {
+        private String rootPath;
+
+        public String getRootPath() {
+            return rootPath;
+        }
+
+        public void setRootPath(final String rootPath) {
+            this.rootPath = rootPath;
+        }
+    }
+
     public static class EncryptionProperties {
 
         /**
@@ -350,9 +406,14 @@ public class FileStorageProperties {
         private String keyId = "default";
 
         /**
-         * Base64-encoded AES key (128/192/256 bit).
+         * Base64-encoded AES key (128/192/256 bit), stored under {@link #keyId}.
          */
         private String base64Key;
+
+        /**
+         * Base64-encoded AES keys by key identifier; all of them can decrypt, {@link #keyId} picks the one for new files.
+         */
+        private Map<String, String> keys = new LinkedHashMap<>();
 
         public boolean isEnabled() {
             return enabled;
@@ -392,6 +453,14 @@ public class FileStorageProperties {
 
         public void setBase64Key(final String base64Key) {
             this.base64Key = base64Key;
+        }
+
+        public Map<String, String> getKeys() {
+            return keys;
+        }
+
+        public void setKeys(final Map<String, String> keys) {
+            this.keys = keys;
         }
     }
 }

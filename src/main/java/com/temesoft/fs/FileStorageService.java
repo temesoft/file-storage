@@ -3,7 +3,11 @@ package com.temesoft.fs;
 import java.io.InputStream;
 
 /**
- * Interface for file storage service
+ * Interface for file storage service.
+ * <p>
+ * {@code create(...)} checks that the file does not exist and then writes it. These are two separate steps, so
+ * {@code create(...)} is not safe against concurrent writers of the same id: when two callers create the same id at the
+ * same time, both may succeed and the last write wins.
  */
 public interface FileStorageService<T> {
 
@@ -35,7 +39,8 @@ public interface FileStorageService<T> {
     long getSize(T id) throws FileStorageException;
 
     /**
-     * Creates file using provided id and byte array
+     * Creates file using provided id and byte array. Fails when the file already exists (see the class description for
+     * concurrent writers).
      *
      * @param id    - file id
      * @param bytes - byte array of content
@@ -59,10 +64,11 @@ public interface FileStorageService<T> {
     }
 
     /**
-     * Creates file using provided id and input stream
+     * Creates file using provided id and input stream. Fails when the file already exists (see the class description
+     * for concurrent writers). The input stream is always closed, whether the call succeeds or fails.
      *
      * @param id          - file id
-     * @param inputStream - input stream of content
+     * @param inputStream - input stream of content; closed by this method
      * @param contentSize - size of content in bytes
      * @throws FileStorageException - thrown when unable to create file
      */
@@ -114,13 +120,17 @@ public interface FileStorageService<T> {
     byte[] getBytes(T id) throws FileStorageException;
 
     /**
-     * Returns byte array range of file content using provided id, startPosition and endPosition
+     * Returns byte array range of file content using provided id, startPosition and endPosition.
+     * A range that ends past the end of the file returns the bytes up to the end of the file; an empty range
+     * ({@code startPosition == endPosition}) returns an empty array.
      *
      * @param id            - file id
      * @param startPosition - start position of byte array to return, inclusive.
      * @param endPosition   - end position of byte array to return, exclusive.
      * @return - byte array range of file content
-     * @throws FileStorageException - thrown when unable to get bytes range of file
+     * @throws FileStorageException - thrown when the file does not exist, {@code startPosition} is negative,
+     *                              {@code endPosition} is before {@code startPosition}, a non-empty range starts at or
+     *                              past the end of the file, or the range cannot be read
      */
     byte[] getBytes(T id, long startPosition, long endPosition) throws FileStorageException;
 
@@ -134,9 +144,11 @@ public interface FileStorageService<T> {
     InputStream getInputStream(T id) throws FileStorageException;
 
     /**
-     * Deletes all available files
+     * Deletes all files stored by this service. Only the files are removed: the root directory, bucket or container
+     * is kept. Implementations provided by this library refuse to run this unless it was allowed when the service
+     * was created ({@code allowDeleteAll} constructor argument or the {@code allow-delete-all} property).
      *
-     * @throws FileStorageException - when unable to delete all files
+     * @throws FileStorageException - when deleteAll() is not allowed or unable to delete all files
      */
     void deleteAll() throws FileStorageException;
 

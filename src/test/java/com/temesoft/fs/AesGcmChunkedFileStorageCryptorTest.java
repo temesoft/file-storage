@@ -28,7 +28,7 @@ class AesGcmChunkedFileStorageCryptorTest {
         try {
             ROOT_PATH = Files.createTempDirectory(SystemFileStorageServiceImplTest.class.getName());
             FILE_STORAGE_SERVICE = new EncryptingFileStorageServiceWrapper<>(
-                    new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, ROOT_PATH),
+                    new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, ROOT_PATH, true),
                     new AesGcmChunkedFileStorageCryptor("main", "V3dYQjZ2cWJ5QjVyR0t3Y0tVS2N6N0pqZGRxNzR2cVg="),
                     128
             );
@@ -84,12 +84,12 @@ class AesGcmChunkedFileStorageCryptorTest {
                 create(FILE_ID, new ByteArrayInputStream(BYTE_CONTENT), BYTE_CONTENT.length));
 
         assertThatThrownBy(() -> FILE_STORAGE_SERVICE.getBytes(FILE_ID, -4, 10))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("startPosition must be >= 0");
+                .isInstanceOf(FileStorageException.class)
+                .hasMessage("Invalid range [-4, 10) for file with ID: %s", FILE_ID);
 
         assertThatThrownBy(() -> FILE_STORAGE_SERVICE.getBytes(FILE_ID, 10, 4))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessage("endPosition must be >= startPosition");
+                .isInstanceOf(FileStorageException.class)
+                .hasMessage("Invalid range [10, 4) for file with ID: %s", FILE_ID);
 
         assertThat(FILE_STORAGE_SERVICE.getBytes(FILE_ID, 4, 4)).hasSize(0);
 

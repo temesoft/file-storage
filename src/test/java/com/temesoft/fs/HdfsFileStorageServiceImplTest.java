@@ -4,6 +4,7 @@ import com.github.ksuid.Ksuid;
 import org.apache.commons.io.IOUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.hdfs.MiniDFSCluster;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -26,6 +27,8 @@ class HdfsFileStorageServiceImplTest {
     private static final Ksuid FILE_ID = Ksuid.newKsuid();
     private static final KsuidFileStorageId STORAGE_FILE_ID = new KsuidFileStorageId(FILE_ID);
 
+    private static final String ROOT_PATH = "/file-storage-test";
+
     private static FileSystem hdfs;
     private static FileStorageService<Ksuid> fileStorageService;
 
@@ -41,7 +44,7 @@ class HdfsFileStorageServiceImplTest {
         cluster.waitActive();
         hdfs = FileSystem.get(conf);
         fileStorageService = new LoggingFileStorageServiceWrapper<>(
-                new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs));
+                new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, ROOT_PATH, true));
     }
 
     @AfterAll
@@ -89,7 +92,7 @@ class HdfsFileStorageServiceImplTest {
         assertThatThrownBy(() -> fileStorageService.getBytes(FILE_ID))
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to get bytes from file with ID: %s", FILE_ID)
-                .hasRootCauseMessage("File not found: %s", STORAGE_FILE_ID.generatePath());
+                .hasRootCauseMessage("File not found: %s", ROOT_PATH + "/" + STORAGE_FILE_ID.generatePath());
 
         assertThatThrownBy(() -> fileStorageService.getInputStream(FILE_ID))
                 .isInstanceOf(FileStorageException.class)
@@ -102,6 +105,76 @@ class HdfsFileStorageServiceImplTest {
         assertThatThrownBy(() -> fileStorageService.delete(FILE_ID))
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
-                .hasRootCauseMessage("File not found: %s", STORAGE_FILE_ID.generatePath());
+                .hasRootCauseMessage("File not found: %s", ROOT_PATH + "/" + STORAGE_FILE_ID.generatePath());
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(fileStorageService, Ksuid.newKsuid());
+    }
+
+    @Test
+    public void testGetBytesRange_ReadsAcrossBlockBoundaries() throws IOException {
+        final var id = Ksuid.newKsuid();
+        final var blockSize = 1024 * 1024;
+        final var content = secure().nextAlphanumeric(blockSize * 2 + 100).getBytes(UTF_8);
+        final var service = new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, ROOT_PATH, true);
+        try (final var output = hdfs.create(new Path(ROOT_PATH, new KsuidFileStorageId(id).generatePath()),
+                true, 4096, (short) 1, blockSize)) {
+            output.write(content);
+        }
+        assertThat(service.getBytes(id, blockSize - 10, blockSize * 2 + 10))
+                .isEqualTo(Arrays.copyOfRange(content, blockSize - 10, blockSize * 2 + 10));
+        service.delete(id);
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(fileStorageService, Ksuid.newKsuid());
+    }
+
+    @Test
+    public void testCreateFromStream_RemovesPartialFileWhenStreamFails() {
+        FileStorageContract.assertFailedStreamLeavesNoFile(fileStorageService, Ksuid.newKsuid());
+    }
+
+    @Test
+    public void testCreate_RejectsPathsOutsideRoot() {
+        FileStorageContract.assertRejectsUnsafePaths(
+                new HdfsFileStorageServiceImpl<>(FileStorageContract.literalPathIdService(), hdfs, ROOT_PATH));
+    }
+
+    @Test
+    public void testDeleteAll_OnlyDeletesFilesUnderRootPath() throws IOException {
+        final var outside = new Path("/outside-root/keep.txt");
+        try (final var output = hdfs.create(outside)) {
+            output.write(BYTE_CONTENT);
+        }
+        FileStorageContract.assertDeleteAllKeepsStorage(fileStorageService, Ksuid.newKsuid(), Ksuid.newKsuid());
+        assertThat(hdfs.exists(outside)).isTrue();
+        assertThat(hdfs.getFileStatus(new Path(ROOT_PATH)).isDirectory()).isTrue();
+        hdfs.delete(outside, false);
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        FileStorageContract.assertDeleteAllDisabled(
+                new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, ROOT_PATH));
+    }
+
+    @Test
+    public void testConstructor_RequiresAbsoluteRootPathOtherThanFileSystemRoot() {
+        assertThatThrownBy(() -> new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("HDFS root path is required");
+        assertThatThrownBy(() -> new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, " "))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("HDFS root path is required");
+        assertThatThrownBy(() -> new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, "/"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("HDFS root path must be an absolute path other than '/': /");
+        assertThatThrownBy(() -> new HdfsFileStorageServiceImpl<>(KsuidFileStorageId::new, hdfs, "relative/dir"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("HDFS root path must be an absolute path other than '/': relative/dir");
     }
 }

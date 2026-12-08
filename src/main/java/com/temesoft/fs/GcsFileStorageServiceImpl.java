@@ -5,6 +5,7 @@ import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.Bucket;
 import com.google.cloud.storage.BucketInfo;
 import com.google.cloud.storage.Storage;
+import com.google.cloud.storage.StorageException;
 
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
@@ -20,16 +21,34 @@ public class GcsFileStorageServiceImpl<T> implements FileStorageService<T> {
 
     private final FileStorageIdService<T> fileStorageIdService;
     private final Bucket bucket;
+    private final boolean allowDeleteAll;
 
     /**
      * Constructor taking {@link FileStorageIdService} and {@link Storage} as arguments to
-     * set up Google Cloud Storage with existing provided bucket name
+     * set up Google Cloud Storage with existing provided bucket name, with {@link #deleteAll()} disabled
      */
     public GcsFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
                                      final Storage gcsStorage,
                                      final String bucketName) {
+        this(fileStorageIdService, gcsStorage, bucketName, false);
+    }
+
+    /**
+     * Constructor taking {@link FileStorageIdService} and {@link Storage} as arguments to
+     * set up Google Cloud Storage with provided bucket name; the bucket is created when missing
+     *
+     * @param fileStorageIdService - id service
+     * @param gcsStorage           - Google Cloud Storage client
+     * @param bucketName           - bucket name
+     * @param allowDeleteAll       - when TRUE, {@link #deleteAll()} is allowed, otherwise it throws
+     */
+    public GcsFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
+                                     final Storage gcsStorage,
+                                     final String bucketName,
+                                     final boolean allowDeleteAll) {
         this.fileStorageIdService = fileStorageIdService;
-        Bucket bucketExisting = gcsStorage.get(bucketName);
+        this.allowDeleteAll = allowDeleteAll;
+        final Bucket bucketExisting = gcsStorage.get(bucketName);
         if (bucketExisting != null) {
             this.bucket = bucketExisting;
         } else {
@@ -46,9 +65,10 @@ public class GcsFileStorageServiceImpl<T> implements FileStorageService<T> {
     @Override
     public boolean exists(final T id) throws FileStorageException {
         try {
-            return bucket.get(fileStorageIdService.fromId(id).generatePath()).exists();
-        } catch (Exception e) {
-            return false;
+            final Blob blob = bucket.get(fileStorageIdService.fromId(id).generatePath());
+            return blob != null && blob.exists();
+        } catch (StorageException e) {
+            throw new FileStorageException("Unable check existence of file with ID: " + id, e);
         }
     }
 
@@ -158,12 +178,17 @@ public class GcsFileStorageServiceImpl<T> implements FileStorageService<T> {
      */
     @Override
     public byte[] getBytes(final T id, final long startPosition, final long endPosition) throws FileStorageException {
+        FileStorageSupport.checkRange(id, startPosition, endPosition);
         try {
-            if (doesNotExist(id)) {
+            final Blob blob = bucket.get(fileStorageIdService.fromId(id).generatePath());
+            if (blob == null || !blob.exists()) {
                 throw new FileNotFoundException("File not found");
             }
-            final Blob blob = bucket.get(fileStorageIdService.fromId(id).generatePath());
-            final int rangeSize = (int) (endPosition - startPosition);
+            if (startPosition == endPosition) {
+                return new byte[0];
+            }
+            final long end = FileStorageSupport.clampRangeEnd(startPosition, endPosition, blob.getSize());
+            final int rangeSize = Math.toIntExact(end - startPosition);
 
             // Create a channel to read from the blob
             try (ReadChannel reader = blob.reader()) {
@@ -214,15 +239,15 @@ public class GcsFileStorageServiceImpl<T> implements FileStorageService<T> {
     }
 
     /**
-     * Deletes all available files
+     * Deletes all files in the bucket; the bucket itself is kept
      *
-     * @throws FileStorageException - when unable to delete all files
+     * @throws FileStorageException - when deleteAll() is not allowed for this instance or unable to delete all files
      */
     @Override
     public void deleteAll() throws FileStorageException {
+        FileStorageSupport.checkDeleteAllAllowed(allowDeleteAll);
         try {
             bucket.list().streamAll().forEach(Blob::delete);
-            bucket.delete();
         } catch (Exception e) {
             throw new FileStorageException("Unable to delete all available files", e);
         }

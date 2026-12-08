@@ -23,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThatNoException;
 @TestPropertySource(properties = {
         "app.file-storage.instances.widget-mem.type=InMemory",
         "app.file-storage.instances.widget-mem.bean-qualifier=service",
+        "app.file-storage.instances.widget-mem.allow-delete-all=true",
         "app.file-storage.instances.widget-mem.custom-wrappers=" +
                 "com.temesoft.fs.spring.MetricsFileStorageServiceWrapper," +
                 "com.temesoft.fs.spring.ObservationFileStorageServiceWrapper," +

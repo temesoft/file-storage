@@ -18,15 +18,32 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
 
     private final FileStorageIdService<T> fileStorageIdService;
     private final Path rootPath;
+    private final boolean allowDeleteAll;
 
     /**
-     * Constructor taking {@link FileStorageIdService} and {@link Path} as argument to set up system file storage with provided root
+     * Constructor taking {@link FileStorageIdService} and {@link Path} as argument to set up system file storage with
+     * provided root, with {@link #deleteAll()} disabled
      */
     public SystemFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService, final Path rootPath) {
+        this(fileStorageIdService, rootPath, false);
+    }
+
+    /**
+     * Constructor taking {@link FileStorageIdService} and {@link Path} as argument to set up system file storage with
+     * provided root
+     *
+     * @param fileStorageIdService - id service
+     * @param rootPath             - root directory; created when missing
+     * @param allowDeleteAll       - when TRUE, {@link #deleteAll()} is allowed, otherwise it throws
+     */
+    public SystemFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
+                                        final Path rootPath,
+                                        final boolean allowDeleteAll) {
         this.fileStorageIdService = fileStorageIdService;
-        this.rootPath = rootPath;
+        this.rootPath = rootPath.toAbsolutePath().normalize();
+        this.allowDeleteAll = allowDeleteAll;
         try {
-            Files.createDirectories(rootPath);
+            Files.createDirectories(this.rootPath);
         } catch (IOException e) {
             throw new FileStorageException("Unable to create directory: " + rootPath, e);
         }
@@ -48,7 +65,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
      */
     @Override
     public boolean exists(final T id) throws FileStorageException {
-        return Files.exists(rootPath.resolve(fileStorageIdService.fromId(id).generatePath()));
+        return Files.exists(resolve(id));
     }
 
     /**
@@ -64,7 +81,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
             if (doesNotExist(id)) {
                 throw new IOException("File does not exist");
             }
-            return Files.size(rootPath.resolve(fileStorageIdService.fromId(id).generatePath()));
+            return Files.size(resolve(id));
         } catch (Exception e) {
             throw new FileStorageException("Unable to get file size with ID: " + id, e);
         }
@@ -83,7 +100,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
             if (exists(id)) {
                 throw new IOException("File already exist");
             }
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             Files.createDirectories(path.getParent());
             Files.write(path, bytes);
         } catch (Exception e) {
@@ -92,7 +109,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
     }
 
     /**
-     * Creates file using provided id and input stream
+     * Creates file using provided id and input stream. A partly written file is removed when reading the stream fails.
      *
      * @param id          - file id
      * @param inputStream - input stream of content
@@ -105,9 +122,14 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
             if (exists(id)) {
                 throw new IOException("File already exist");
             }
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             Files.createDirectories(path.getParent());
-            Files.copy(inputStream, path);
+            try {
+                Files.copy(inputStream, path);
+            } catch (IOException | RuntimeException e) {
+                Files.deleteIfExists(path);
+                throw e;
+            }
         } catch (Exception e) {
             throw new FileStorageException("Unable to create file with ID: " + id, e);
         }
@@ -122,7 +144,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
     @Override
     public void delete(final T id) throws FileStorageException {
         try {
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found: " + path);
             }
@@ -142,7 +164,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
     @Override
     public byte[] getBytes(final T id) throws FileStorageException {
         try {
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found: " + path);
             }
@@ -163,13 +185,18 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
      */
     @Override
     public byte[] getBytes(final T id, final long startPosition, final long endPosition) throws FileStorageException {
+        FileStorageSupport.checkRange(id, startPosition, endPosition);
         try {
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found: " + path);
             }
+            if (startPosition == endPosition) {
+                return new byte[0];
+            }
             try (final RandomAccessFile randomAccessFile = new RandomAccessFile(path.toFile(), "r")) {
-                final byte[] buffer = new byte[(int) (endPosition - startPosition)];
+                final long end = FileStorageSupport.clampRangeEnd(startPosition, endPosition, randomAccessFile.length());
+                final byte[] buffer = new byte[Math.toIntExact(end - startPosition)];
                 randomAccessFile.seek(startPosition);
                 randomAccessFile.readFully(buffer);
                 return buffer;
@@ -189,7 +216,7 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
     @Override
     public InputStream getInputStream(final T id) throws FileStorageException {
         try {
-            final Path path = rootPath.resolve(fileStorageIdService.fromId(id).generatePath());
+            final Path path = resolve(id);
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found: " + path);
             }
@@ -200,14 +227,15 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
     }
 
     /**
-     * Deletes all available files
+     * Deletes all files and folders under the root directory; the root directory itself is kept
      *
-     * @throws FileStorageException - when unable to delete all files
+     * @throws FileStorageException - when deleteAll() is not allowed for this instance or unable to delete all files
      */
     @Override
     public void deleteAll() {
+        FileStorageSupport.checkDeleteAllAllowed(allowDeleteAll);
         try {
-            deleteRecursively(rootPath);
+            deleteContents(rootPath);
         } catch (IOException e) {
             throw new FileStorageException("Unable to delete all available files", e);
         }
@@ -221,8 +249,17 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
         return fileStorageIdService;
     }
 
-    private void deleteRecursively(final Path root) throws IOException {
-        if (root != null && Files.exists(root)) {
+    private Path resolve(final T id) {
+        final String relativePath = FileStorageSupport.checkRelativePath(fileStorageIdService.fromId(id).generatePath());
+        final Path path = rootPath.resolve(relativePath).normalize();
+        if (!path.startsWith(rootPath) || path.equals(rootPath)) {
+            throw new FileStorageException("Generated path is outside the root directory: " + relativePath);
+        }
+        return path;
+    }
+
+    private void deleteContents(final Path root) throws IOException {
+        if (Files.exists(root)) {
             Files.walkFileTree(root, new SimpleFileVisitor<>() {
                 @Override
                 public FileVisitResult visitFile(final Path file, final BasicFileAttributes attrs) throws IOException {
@@ -232,7 +269,12 @@ public class SystemFileStorageServiceImpl<T> implements FileStorageService<T> {
 
                 @Override
                 public FileVisitResult postVisitDirectory(final Path dir, final IOException exc) throws IOException {
-                    Files.delete(dir);
+                    if (exc != null) {
+                        throw exc;
+                    }
+                    if (!dir.equals(root)) {
+                        Files.delete(dir);
+                    }
                     return FileVisitResult.CONTINUE;
                 }
             });

@@ -44,14 +44,14 @@ class GcsFileStorageServiceImplTest {
 
     @BeforeAll
     public static void setup() {
-        final Storage gcsStorage = StorageOptions.newBuilder()
+        gcsStorage = StorageOptions.newBuilder()
                 .setHost("http://localhost:" + GCS_CONTAINER.getMappedPort(4443))
                 .setProjectId("test-project")
                 .setCredentials(NoCredentials.getInstance())
                 .build()
                 .getService();
         fileStorageService = new LoggingFileStorageServiceWrapper<>(
-                new GcsFileStorageServiceImpl<>(UUIDFileStorageId::new, gcsStorage, BUCKET));
+                new GcsFileStorageServiceImpl<>(UUIDFileStorageId::new, gcsStorage, BUCKET, true));
     }
 
     @AfterAll
@@ -124,5 +124,32 @@ class GcsFileStorageServiceImplTest {
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
                 .hasRootCauseMessage("File not found");
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testExists_ReturnsFalseForMissingFile() {
+        assertThat(fileStorageService.exists(UUID.randomUUID())).isFalse();
+    }
+
+    @Test
+    public void testDeleteAll_KeepsBucket() {
+        FileStorageContract.assertDeleteAllKeepsStorage(fileStorageService, UUID.randomUUID(), UUID.randomUUID());
+        assertThat(gcsStorage.get(BUCKET)).isNotNull();
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        FileStorageContract.assertDeleteAllDisabled(
+                new GcsFileStorageServiceImpl<>(UUIDFileStorageId::new, gcsStorage, BUCKET));
     }
 }

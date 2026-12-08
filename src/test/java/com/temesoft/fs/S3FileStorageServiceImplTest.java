@@ -37,7 +37,15 @@ class S3FileStorageServiceImplTest {
     @Container
     private static final LocalStackContainer localstack = new LocalStackContainer(
             DockerImageName.parse("localstack/localstack:3.0"))
-            .withServices(S3);
+            .withServices(S3)
+            // LocalStackContainer executes its start script as soon as the file exists, which can fail
+            // with "Text file busy" while the copy is still in progress. Wait for the script to be fully
+            // written (its last line) and run it through sh, so the file itself is never exec'd.
+            .withCreateContainerCmdModifier(cmd -> cmd.withEntrypoint(
+                    "sh",
+                    "-c",
+                    "until grep -q docker-entrypoint.sh /testcontainers_start.sh 2>/dev/null; do sleep 0.1; done; "
+                            + "exec sh /testcontainers_start.sh"));
 
     private static S3Client s3Client;
     private static FileStorageService<UUID> fileStorageService;
@@ -59,7 +67,7 @@ class S3FileStorageServiceImplTest {
                 .build());
 
         fileStorageService = new LoggingFileStorageServiceWrapper<>(
-                new S3FileStorageServiceImpl<>(UUIDFileStorageId::new, s3Client, BUCKET_NAME));
+                new S3FileStorageServiceImpl<>(UUIDFileStorageId::new, s3Client, BUCKET_NAME, true));
     }
 
     @AfterAll
@@ -126,5 +134,27 @@ class S3FileStorageServiceImplTest {
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
                 .hasRootCauseMessage("File not found");
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testDeleteAll_KeepsBucket() {
+        FileStorageContract.assertDeleteAllKeepsStorage(fileStorageService, UUID.randomUUID(), UUID.randomUUID());
+        assertThat(s3Client.listBuckets().buckets()).anyMatch(bucket -> bucket.name().equals(BUCKET_NAME));
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        FileStorageContract.assertDeleteAllDisabled(
+                new S3FileStorageServiceImpl<>(UUIDFileStorageId::new, s3Client, BUCKET_NAME));
     }
 }
