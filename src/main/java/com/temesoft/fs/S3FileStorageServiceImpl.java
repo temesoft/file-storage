@@ -29,17 +29,35 @@ public class S3FileStorageServiceImpl<T> implements FileStorageService<T> {
     private final FileStorageIdService<T> fileStorageIdService;
     private final S3Client s3Client;
     private final String bucketName;
+    private final boolean allowDeleteAll;
 
     /**
      * Constructor taking {@link FileStorageIdService} and {@link S3Client} and as argument to set up
-     * AWS S3 file storage with provided bucket name
+     * AWS S3 file storage with provided bucket name, with {@link #deleteAll()} disabled
      */
     public S3FileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
                                     final S3Client s3Client,
                                     final String bucketName) {
+        this(fileStorageIdService, s3Client, bucketName, false);
+    }
+
+    /**
+     * Constructor taking {@link FileStorageIdService} and {@link S3Client} and as argument to set up
+     * AWS S3 file storage with provided bucket name
+     *
+     * @param fileStorageIdService - id service
+     * @param s3Client             - S3 client
+     * @param bucketName           - existing bucket name
+     * @param allowDeleteAll       - when TRUE, {@link #deleteAll()} is allowed, otherwise it throws
+     */
+    public S3FileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
+                                    final S3Client s3Client,
+                                    final String bucketName,
+                                    final boolean allowDeleteAll) {
         this.fileStorageIdService = fileStorageIdService;
         this.s3Client = s3Client;
         this.bucketName = bucketName;
+        this.allowDeleteAll = allowDeleteAll;
     }
 
     /**
@@ -182,7 +200,9 @@ public class S3FileStorageServiceImpl<T> implements FileStorageService<T> {
                     .bucket(bucketName)
                     .key(fileStorageIdService.fromId(id).generatePath())
                     .build();
-            return s3Client.getObject(request).readAllBytes();
+            try (InputStream inputStream = s3Client.getObject(request)) {
+                return inputStream.readAllBytes();
+            }
         } catch (Exception e) {
             throw new FileStorageException("Unable to get bytes from file with ID: " + id, e);
         }
@@ -199,16 +219,27 @@ public class S3FileStorageServiceImpl<T> implements FileStorageService<T> {
      */
     @Override
     public byte[] getBytes(final T id, final long startPosition, final long endPosition) throws FileStorageException {
+        FileStorageSupport.checkRange(id, startPosition, endPosition);
         try {
-            if (doesNotExist(id)) {
+            final String key = fileStorageIdService.fromId(id).generatePath();
+            final long size;
+            try {
+                size = s3Client.headObject(HeadObjectRequest.builder().bucket(bucketName).key(key).build()).contentLength();
+            } catch (NoSuchKeyException e) {
                 throw new FileNotFoundException("File not found");
             }
+            if (startPosition == endPosition) {
+                return new byte[0];
+            }
+            final long end = FileStorageSupport.clampRangeEnd(startPosition, endPosition, size);
             final GetObjectRequest request = GetObjectRequest.builder()
                     .bucket(bucketName)
-                    .key(fileStorageIdService.fromId(id).generatePath())
-                    .range("bytes=" + startPosition + "-" + (endPosition - 1))
+                    .key(key)
+                    .range("bytes=" + startPosition + "-" + (end - 1))
                     .build();
-            return s3Client.getObject(request).readAllBytes();
+            try (InputStream inputStream = s3Client.getObject(request)) {
+                return inputStream.readAllBytes();
+            }
         } catch (Exception e) {
             throw new FileStorageException("Unable to get bytes range from file with ID: " + id, e);
         }
@@ -238,12 +269,13 @@ public class S3FileStorageServiceImpl<T> implements FileStorageService<T> {
     }
 
     /**
-     * Deletes all available files
+     * Deletes all objects in the bucket; the bucket itself is kept
      *
-     * @throws FileStorageException - when unable to delete all files
+     * @throws FileStorageException - when deleteAll() is not allowed for this instance or unable to delete all files
      */
     @Override
     public void deleteAll() throws FileStorageException {
+        FileStorageSupport.checkDeleteAllAllowed(allowDeleteAll);
         try {
             final ListObjectsV2Request listObjectsV2Request = ListObjectsV2Request.builder()
                     .bucket(bucketName)

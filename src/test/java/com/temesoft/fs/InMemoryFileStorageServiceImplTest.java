@@ -20,7 +20,7 @@ class InMemoryFileStorageServiceImplTest {
     private static final byte[] BYTE_CONTENT = secure().nextAlphanumeric(1024).getBytes(UTF_8);
     private static final UUID FILE_ID = UUID.randomUUID();
     private static final FileStorageService<UUID> FILE_STORAGE_SERVICE = new LoggingFileStorageServiceWrapper<>(
-            new InMemoryFileStorageServiceImpl<>(UUIDFileStorageId::new));
+            new InMemoryFileStorageServiceImpl<>(UUIDFileStorageId::new, true));
 
     @AfterEach
     public void tearDown() {
@@ -84,5 +84,38 @@ class InMemoryFileStorageServiceImplTest {
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
                 .hasRootCauseMessage("File not found");
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(FILE_STORAGE_SERVICE, UUID.randomUUID());
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(FILE_STORAGE_SERVICE, UUID.randomUUID());
+    }
+
+    @Test
+    public void testDeleteAll_KeepsStorageUsable() {
+        FileStorageContract.assertDeleteAllKeepsStorage(FILE_STORAGE_SERVICE, UUID.randomUUID(), UUID.randomUUID());
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        final var service = new InMemoryFileStorageServiceImpl<UUID>(UUIDFileStorageId::new);
+        service.create(FILE_ID, BYTE_CONTENT);
+        FileStorageContract.assertDeleteAllDisabled(service);
+        assertThat(service.exists(FILE_ID)).isTrue();
+    }
+
+    @Test
+    public void testCreateAndGetBytes_StoredContentIsNotSharedWithCaller() {
+        final var content = BYTE_CONTENT.clone();
+        FILE_STORAGE_SERVICE.create(FILE_ID, content);
+        content[0] = (byte) (content[0] + 1);
+        final var read = FILE_STORAGE_SERVICE.getBytes(FILE_ID);
+        read[1] = (byte) (read[1] + 1);
+        assertThat(FILE_STORAGE_SERVICE.getBytes(FILE_ID)).isEqualTo(BYTE_CONTENT);
     }
 }

@@ -28,7 +28,7 @@ class SystemFileStorageServiceImplTest {
         try {
             ROOT_PATH = Files.createTempDirectory(SystemFileStorageServiceImplTest.class.getName());
             FILE_STORAGE_SERVICE = new LoggingFileStorageServiceWrapper<>(
-                    new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, ROOT_PATH));
+                    new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, ROOT_PATH, true));
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
@@ -96,5 +96,41 @@ class SystemFileStorageServiceImplTest {
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
                 .hasRootCauseMessage("File not found: %s", ROOT_PATH.resolve(new UUIDFileStorageId(FILE_ID).generatePath()));
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(FILE_STORAGE_SERVICE, UUID.randomUUID());
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(FILE_STORAGE_SERVICE, UUID.randomUUID());
+    }
+
+    @Test
+    public void testDeleteAll_KeepsRootDirectory() {
+        FileStorageContract.assertDeleteAllKeepsStorage(FILE_STORAGE_SERVICE, UUID.randomUUID(), UUID.randomUUID());
+        assertThat(ROOT_PATH).isDirectory();
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        final var service = new SystemFileStorageServiceImpl<UUID>(UUIDFileStorageId::new, ROOT_PATH);
+        FileStorageContract.assertDeleteAllDisabled(service);
+    }
+
+    @Test
+    public void testCreate_RejectsPathsOutsideRoot() throws IOException {
+        final var root = Files.createTempDirectory(ROOT_PATH, "root");
+        final var service = new SystemFileStorageServiceImpl<>(FileStorageContract.literalPathIdService(), root);
+        FileStorageContract.assertRejectsUnsafePaths(service);
+        assertThat(ROOT_PATH.resolve("escape")).doesNotExist();
+        assertThat(root.resolveSibling("escape")).doesNotExist();
+    }
+
+    @Test
+    public void testCreateFromStream_RemovesPartialFileWhenStreamFails() {
+        FileStorageContract.assertFailedStreamLeavesNoFile(FILE_STORAGE_SERVICE, UUID.randomUUID());
     }
 }

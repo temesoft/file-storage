@@ -38,7 +38,7 @@ class LoggingFileStorageServiceWrapperTest extends TestBase {
                     public String generatePath() {
                         return value().toString();
                     }
-                })
+                }, true)
         );
 
         // following is just to create the log entries, no specific business logic

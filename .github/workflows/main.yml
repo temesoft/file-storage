@@ -18,4 +18,5 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
       - name: Build with Maven
-        run: mvn --batch-mode --update-snapshots verify -Dgpg.skip
+        run: mvn --batch-mode --update-snapshots verify -Dgpg.skip      - name: Test with Spring Boot 4
+        run: mvn --batch-mode --update-snapshots clean verify -Pboot4 -Dgpg.skip

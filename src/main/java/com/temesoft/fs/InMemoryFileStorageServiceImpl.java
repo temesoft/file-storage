@@ -1,7 +1,6 @@
 package com.temesoft.fs;
 
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -14,17 +13,29 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> {
 
-    private static final int BYTE_BUFFER_SIZE = 10_240;
-
     private final Map<String, byte[]> files = new ConcurrentHashMap<>();
 
     private final FileStorageIdService<T> fileStorageIdService;
+    private final boolean allowDeleteAll;
+
+    /**
+     * Constructor taking {@link FileStorageIdService} as argument to set up in-memory file storage,
+     * with {@link #deleteAll()} disabled
+     */
+    public InMemoryFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService) {
+        this(fileStorageIdService, false);
+    }
 
     /**
      * Constructor taking {@link FileStorageIdService} as argument to set up in-memory file storage
+     *
+     * @param fileStorageIdService - id service
+     * @param allowDeleteAll       - when TRUE, {@link #deleteAll()} is allowed, otherwise it throws
      */
-    public InMemoryFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService) {
+    public InMemoryFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
+                                          final boolean allowDeleteAll) {
         this.fileStorageIdService = fileStorageIdService;
+        this.allowDeleteAll = allowDeleteAll;
     }
 
     /**
@@ -78,7 +89,7 @@ public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> 
             if (exists(id)) {
                 throw new IOException("File already exist");
             }
-            files.put(fileStorageIdService.fromId(id).generatePath(), bytes);
+            files.put(fileStorageIdService.fromId(id).generatePath(), bytes.clone());
         } catch (Exception e) {
             throw new FileStorageException("Unable to create file with ID: " + id, e);
         }
@@ -98,13 +109,7 @@ public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> 
             if (exists(id)) {
                 throw new IOException("File already exist");
             }
-            final byte[] buffer = new byte[BYTE_BUFFER_SIZE];
-            final ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-            int bytesRead;
-            while ((bytesRead = inputStream.read(buffer)) != -1) {
-                outputStream.write(buffer, 0, bytesRead);
-            }
-            files.put(fileStorageIdService.fromId(id).generatePath(), outputStream.toByteArray());
+            files.put(fileStorageIdService.fromId(id).generatePath(), inputStream.readAllBytes());
         } catch (IOException e) {
             throw new FileStorageException("Unable to create file with ID: " + id, e);
         }
@@ -141,7 +146,7 @@ public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> 
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found");
             }
-            return files.get(fileStorageIdService.fromId(id).generatePath());
+            return files.get(fileStorageIdService.fromId(id).generatePath()).clone();
         } catch (Exception e) {
             throw new FileStorageException("Unable to get bytes from file with ID: " + id, e);
         }
@@ -158,11 +163,17 @@ public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> 
      */
     @Override
     public byte[] getBytes(final T id, final long startPosition, final long endPosition) throws FileStorageException {
+        FileStorageSupport.checkRange(id, startPosition, endPosition);
         try {
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found");
             }
-            return Arrays.copyOfRange(files.get(fileStorageIdService.fromId(id).generatePath()), (int) startPosition, (int) endPosition);
+            if (startPosition == endPosition) {
+                return new byte[0];
+            }
+            final byte[] content = files.get(fileStorageIdService.fromId(id).generatePath());
+            final long end = FileStorageSupport.clampRangeEnd(startPosition, endPosition, content.length);
+            return Arrays.copyOfRange(content, (int) startPosition, (int) end);
         } catch (Exception e) {
             throw new FileStorageException("Unable to get bytes range from file with ID: " + id, e);
         }
@@ -189,9 +200,12 @@ public class InMemoryFileStorageServiceImpl<T> implements FileStorageService<T> 
 
     /**
      * Deletes all available files
+     *
+     * @throws FileStorageException - when deleteAll() is not allowed for this instance
      */
     @Override
     public void deleteAll() {
+        FileStorageSupport.checkDeleteAllAllowed(allowDeleteAll);
         files.clear();
     }
 

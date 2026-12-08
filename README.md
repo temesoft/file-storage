@@ -54,7 +54,7 @@
 <dependency>
     <groupId>io.github.temesoft</groupId>
     <artifactId>file-storage</artifactId>
-    <version>1.12.0</version>
+    <version>1.14.0</version>
 </dependency>
 ```
 
@@ -63,7 +63,7 @@
 ## Gradle dependency
 
 ```gradle
-testImplementation 'io.github.temesoft:file-storage:1.12.0'
+testImplementation 'io.github.temesoft:file-storage:1.14.0'
 ```
 
 -------
@@ -120,22 +120,30 @@ FileStorageService<UUID> fileStorageService = new AzureFileStorageServiceImpl<>(
 #### SFTP file storage initialization (Password)
 ```java
 Properties props = new Properties();
-props.setProperty("StrictHostKeyChecking", "no");
+props.setProperty("StrictHostKeyChecking", "yes");
 FileStorageService<UUID> fileStorageService = new SftpFileStorageServiceImpl<>(
         UUIDFileStorageId::new,
         SFTP_HOSTNAME,
         SFTP_PORT,
         USERNAME,
         PASSWORD,
+        null, // private key path
+        null, // passphrase
         ROOT_DIRECTORY,
-        props
+        props,
+        "/home/app/.ssh/known_hosts", // checks the server's host key
+        30_000, // connect timeout in milliseconds
+        false // allowDeleteAll
 );
 ```
+Each call opens its own SSH session and closes it when the call finishes. `ROOT_DIRECTORY` must exist; all files are
+stored below it. Setting `StrictHostKeyChecking=no` turns off host key checks and logs a warning at start-up: use a
+known hosts file instead.
 
 #### SFTP file storage initialization (SSH Key)
 ```java
 Properties props = new Properties();
-props.setProperty("StrictHostKeyChecking", "no");
+props.setProperty("StrictHostKeyChecking", "yes");
 FileStorageService<UUID> fileStorageService = new SftpFileStorageServiceImpl<>(
         UUIDFileStorageId::new,
         SFTP_HOSTNAME,
@@ -145,7 +153,10 @@ FileStorageService<UUID> fileStorageService = new SftpFileStorageServiceImpl<>(
         PRIVATE_KEY_PATH,
         PASSPHRASE,
         ROOT_DIRECTORY,
-        props
+        props,
+        "/home/app/.ssh/known_hosts",
+        30_000,
+        false
 );
 ```
 
@@ -154,7 +165,8 @@ FileStorageService<UUID> fileStorageService = new SftpFileStorageServiceImpl<>(
 ```java
 FileStorageService<UUID> fileStorageService = new HdfsFileStorageServiceImpl<>(
         UUIDFileStorageId::new, 
-        hdfsFileSystem
+        hdfsFileSystem,
+        "/data/docs" // required root path: absolute, not "/"
 );
 ```
 
@@ -164,6 +176,12 @@ FileStorageService<UUID> fileStorageService = new InMemoryFileStorageServiceImpl
         UUIDFileStorageId::new
 );
 ```
+
+#### Enabling `deleteAll()`
+`deleteAll()` removes every file in the storage, so it is disabled by default and throws `FileStorageException`.
+Every implementation has a constructor taking `allowDeleteAll` as its last argument, for example
+`new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, Path.of("/data"), true)`. When allowed, it deletes the
+files only: the root directory, bucket or container is kept.
 
 -------
 
@@ -210,12 +228,24 @@ FileStorageCryptor cryptor = new AesGcmChunkedFileStorageCryptor(
         "base64-encoded-256-bit-aes-key"
 );
 
+// Key rotation: new files use "key-2", files written with "key-1" can still be read
+FileStorageCryptor rotatingCryptor = new AesGcmChunkedFileStorageCryptor(
+        "key-2",
+        Map.of(
+                "key-1", AesGcmChunkedFileStorageCryptor.decodeAesKey("base64-encoded-key-1"),
+                "key-2", AesGcmChunkedFileStorageCryptor.decodeAesKey("base64-encoded-key-2")
+        )
+);
+
 FileStorageService<UUID> encryptedStorage = new EncryptingFileStorageServiceWrapper<>(
         new SystemFileStorageServiceImpl<>(UUIDFileStorageId::new, Path.of("/data")),
         cryptor,
         65536 // 64KB chunk size
 );
 ```
+`create(id, inputStream, contentSize)` encrypts the stream one chunk at a time, so large files are not held in memory.
+Reads check that the stored file is complete: a file that was truncated, has extra bytes, was changed, or is not
+encrypted at all fails with `FileStorageException` (or `IOException` while reading from `getInputStream`).
 
 #### Encrypted File Layout:
 - **Header:** Metadata including version, algorithm, chunk size, original size, and key ID.
@@ -267,9 +297,13 @@ public class CustomFileStorageServiceWrapper<T> implements FileStorageServiceWra
 
 File storage service beans can be configured using a simple property interface by using 
 [FileStorageBeanRegistryConfiguration](src/main/java/com/temesoft/fs/spring/FileStorageBeanRegistryConfiguration.java).
+Works with Spring Boot 3.5 and 4.x.
+It is a Spring Boot auto-configuration: adding the library and the properties below is enough, no component scan or
+`@Import` is needed. Configuration is checked at start-up; the storage beans are created like any other bean, after the
+beans they need (for example `S3Client`).
 Following is a list of possible configuration properties:
 ```properties
-# Global setting for actuator endpoint
+# Global setting for actuator endpoint "filestorage"
 app.file-storage.endpoint-enabled=true
 
 # Instance configuration
@@ -284,6 +318,8 @@ app.file-storage.instances.widget-mem.custom-wrappers=\
   com.temesoft.fs.spring.MetricsFileStorageServiceWrapper,\
   com.temesoft.fs.spring.ObservationFileStorageServiceWrapper,\
   com.company.YourCustomFileStorageServiceWrapper
+# Allows deleteAll() for this instance (disabled by default)
+app.file-storage.instances.widget-mem.allow-delete-all=false
 
 # Instance with Encryption enabled
 app.file-storage.instances.secure-sys.type=System
@@ -296,6 +332,10 @@ app.file-storage.instances.secure-sys.encryption.enabled=true
 app.file-storage.instances.secure-sys.encryption.key-id=prod-key-1
 app.file-storage.instances.secure-sys.encryption.base64-key=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
 app.file-storage.instances.secure-sys.encryption.chunk-size=65536
+# Key rotation: instead of base64-key, list every key by id; key-id picks the one used for new files
+#app.file-storage.instances.secure-sys.encryption.key-id=prod-key-2
+#app.file-storage.instances.secure-sys.encryption.keys.prod-key-1=MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=
+#app.file-storage.instances.secure-sys.encryption.keys.prod-key-2=V3dYQjZ2cWJ5QjVyR0t3Y0tVS2N6N0pqZGRxNzR2cVg=
 
 app.file-storage.instances.trinket-sys.type=System
 app.file-storage.instances.trinket-sys.bean-qualifier=trinketSysFileStorage
@@ -315,8 +355,12 @@ app.file-storage.instances.trinket-sftp.sftp.password=password
 app.file-storage.instances.trinket-sftp.sftp.private-key-path=/path/to/id_rsa
 app.file-storage.instances.trinket-sftp.sftp.passphrase=optional_passphrase
 app.file-storage.instances.trinket-sftp.sftp.root-directory=/tmp/test-file-storage
-# Additional configuration for jsch sftp (for example "StrictHostKeyChecking=no")
-app.file-storage.instances.trinket-sftp.sftp.config-properties.StrictHostKeyChecking=no
+# Known hosts file used to check the server's host key
+app.file-storage.instances.trinket-sftp.sftp.known-hosts-path=/home/app/.ssh/known_hosts
+# Timeout for opening the SSH session and SFTP channel (default 30s)
+app.file-storage.instances.trinket-sftp.sftp.connect-timeout=30s
+# Additional configuration for jsch sftp; "StrictHostKeyChecking=no" logs a warning at start-up
+app.file-storage.instances.trinket-sftp.sftp.config-properties.StrictHostKeyChecking=yes
 
 # S3 integration will require a bean software.amazon.awssdk.services.s3.S3Client
 app.file-storage.instances.trinket-s3.type=S3
@@ -337,18 +381,18 @@ app.file-storage.instances.trinket-azure.type=Azure
 app.file-storage.instances.trinket-azure.bean-qualifier=trinketAzureFileStorage
 app.file-storage.instances.trinket-azure.entity-class=org.some.where.Trinket
 app.file-storage.instances.trinket-azure.id-service=org.some.where.TrinketFileStorageIdService
-app.file-storage.instances.trinket-azure.azure.bucket-name=test-bucket
 
 # HDFS integration will require a bean org.apache.hadoop.fs.FileSystem
 app.file-storage.instances.trinket-hdfs.type=HDFS
 app.file-storage.instances.trinket-hdfs.bean-qualifier=trinketHdfsFileStorage
 app.file-storage.instances.trinket-hdfs.entity-class=org.some.where.Trinket
 app.file-storage.instances.trinket-hdfs.id-service=org.some.where.TrinketFileStorageIdService
-app.file-storage.instances.trinket-hdfs.azure.bucket-name=test-bucket
+# Absolute path all files are stored under (required, must not be "/")
+app.file-storage.instances.trinket-hdfs.hdfs.root-path=/data/trinkets
 ```
 
 #### Actuator Endpoint
-When enabled, the `/actuator/file-storage` endpoint provides a JSON view of all registered storage beans, their descriptions, and underlying implementations (unwrapping any decorators).
+When enabled, the `/actuator/filestorage` endpoint provides a JSON view of all registered storage beans, their descriptions, and underlying implementations (unwrapping any decorators).
 
 ## Custom storage id usage
 
@@ -405,7 +449,7 @@ fileStorageService.create(storageId, byteArrayToStore);
 // Creates file using provided id and byte array, when overwrite is TRUE, tries to delete the file before creation
 fileStorageService.create(storageId, byteArrayToStore, overwrite);
 
-// Creates file using provided id and input stream
+// Creates file using provided id and input stream; the stream is always closed
 fileStorageService.create(storageId, inputStreamWithContentToStore, contentSize);
 
 // Creates file using provided id and input stream, when overwrite is TRUE, tries to delete the file before creation
@@ -414,7 +458,9 @@ fileStorageService.create(storageId, inputStreamWithContentToStore, contentSize,
 // Returns byte array of file content using provided id
 byte[] storedContent = fileStorageService.getBytes(storageId);
 
-// Returns byte array range of file content using provided id, startPosition and endPosition
+// Returns byte array range of file content using provided id, startPosition (inclusive) and endPosition (exclusive).
+// A range ending past the end of the file is clamped to the end, startPosition == endPosition returns an empty array,
+// and a range starting at or past the end of the file throws FileStorageException
 byte[] storedContentRange = fileStorageService.getBytes(storageId, startPosition, endPosition);
 
 // Returns input stream of file content using provided id
@@ -426,9 +472,12 @@ fileStorageService.delete(storageId);
 // Deletes file if it exists and if it does not exist simply returns
 fileStorageService.deleteIfExists(storageId);
 
-// Deletes all available files
+// Deletes all files (not the root directory, bucket or container); throws unless allowDeleteAll is enabled
 fileStorageService.deleteAll();
 ```
+
+`create()` checks that the file does not exist and then writes it. Two concurrent calls with the same id can both pass
+the check, so use ids that are unique per file (for example UUID or KSUID) or coordinate writers yourself.
 
 -------
 
@@ -445,7 +494,8 @@ Common failure scenarios that throw `FileStorageException`:
 - **Authentication Failure:** Incorrect credentials provided for storage backends.
 - **Access Denied:** Insufficient permissions to perform a requested storage operation.
 - **File Already Exists:** Attempting to create a file that already exists without the `overwrite` flag.
-- **Range Error:** Invalid `startPosition` or `endPosition` for partial content reads.
+- **Range Error:** Negative `startPosition`, `endPosition` before `startPosition`, or a range starting at or past the end of the file.
+- **deleteAll() Disabled:** Calling `deleteAll()` on a storage that does not allow it.
 
 Example of handling exceptions:
 ```java

@@ -2,7 +2,6 @@ package com.temesoft.fs.spring;
 
 import com.azure.storage.blob.BlobContainerClient;
 import com.google.cloud.storage.Storage;
-import com.google.common.annotations.VisibleForTesting;
 import com.temesoft.fs.AesGcmChunkedFileStorageCryptor;
 import com.temesoft.fs.AzureFileStorageServiceImpl;
 import com.temesoft.fs.EncryptingFileStorageServiceWrapper;
@@ -29,46 +28,54 @@ import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProce
 import org.springframework.beans.factory.support.GenericBeanDefinition;
 import org.springframework.boot.actuate.endpoint.annotation.Endpoint;
 import org.springframework.boot.actuate.endpoint.annotation.ReadOperation;
+import org.springframework.boot.autoconfigure.AutoConfiguration;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextAware;
 import org.springframework.context.EnvironmentAware;
-import org.springframework.context.annotation.Configuration;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.services.s3.S3Client;
 
+import javax.crypto.SecretKey;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.Path;
 import java.util.AbstractMap;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 import static com.temesoft.fs.FileStorageServiceWrapper.listWrappers;
 import static com.temesoft.fs.spring.FileStorageProperties.PREFIX;
-import static org.apache.commons.collections4.CollectionUtils.isNotEmpty;
 import static org.springframework.beans.factory.config.BeanDefinition.SCOPE_SINGLETON;
 import static org.springframework.util.ObjectUtils.isEmpty;
 
 /**
- * Configuration class setting up a bean registry approach to creating one or more beans {@link FileStorageService}
+ * Auto-configuration setting up a bean registry approach to creating one or more beans {@link FileStorageService}
  * specified by configuration defined in {@link FileStorageProperties}.
  * Registers custom actuator endpoint describing file storage beans registered.
+ * <p>
+ * Configuration is checked when bean definitions are registered; the storage services themselves are built when their
+ * beans are created, so beans they need (for example {@link S3Client}) are fully initialized first.
  */
-@Configuration
+@AutoConfiguration
+@EnableConfigurationProperties(FileStorageProperties.class)
 public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegistryPostProcessor, EnvironmentAware, ApplicationContextAware {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(FileStorageBeanRegistryConfiguration.class);
-    public static final String ENDPOINT_ID = "file-storage";
+    public static final String ENDPOINT_ID = "filestorage";
     private static final String USAGE_MESSAGE =
             "Processing file storage configuration '{}.instances.{}.*' into implementation '{}' setup " +
                     "for entity '{}' and id service '{}' as bean '{}'";
     private static final String GENERATING_MESSAGE = "Generating {} {} bean(s)";
     private static final String PROPERTY_NAME_PORTION = ".instances.%s.";
+    private static final String INSTANCE_ATTRIBUTE = FileStorageBeanRegistryConfiguration.class.getName() + ".instance";
 
     private AutowireCapableBeanFactory beanFactory;
 
@@ -91,7 +98,7 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
      * Can be disabled using configuration property: `app.file-storage.endpoint-enabled=false`
      */
     @Component
-    @ConditionalOnProperty(value = "${" + PREFIX + ".endpoint-enabled:true}", matchIfMissing = true, havingValue = "true")
+    @ConditionalOnProperty(prefix = PREFIX, name = "endpoint-enabled", havingValue = "true", matchIfMissing = true)
     @Endpoint(id = FileStorageBeanRegistryConfiguration.ENDPOINT_ID)
     public static class FileStorageEndpoint implements ApplicationContextAware {
 
@@ -103,7 +110,7 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
         }
 
         /**
-         * Endpoint read operation, when enabled - accessible via /actuator/file-storage
+         * Endpoint read operation, when enabled - accessible via /actuator/filestorage
          */
         @ReadOperation
         @SuppressWarnings("rawtypes")
@@ -141,9 +148,10 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
     }
 
     /**
-     * Method for file storage bean creation from configuration provided in {@link FileStorageProperties}
+     * Method for file storage bean creation from configuration provided in {@link FileStorageProperties}.
+     * Instances already registered by this configuration (for example when it is both auto-configured and imported)
+     * are skipped.
      */
-    @VisibleForTesting
     protected void postProcessInstancesToBeans(final BeanDefinitionRegistry registry,
                                                final FileStorageProperties fileStorageProperties) {
         LOGGER.info(
@@ -168,6 +176,10 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                     throw new IllegalStateException("Missing configuration for bean qualifier: " +
                             PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "bean-qualifier");
                 }
+                if (registry.containsBeanDefinition(config.getBeanQualifier())
+                        && key.equals(registry.getBeanDefinition(config.getBeanQualifier()).getAttribute(INSTANCE_ATTRIBUTE))) {
+                    return;
+                }
                 final Class<?> idService = Class.forName(config.getIdService());
                 final Class<?> entityClass = Class.forName(config.getEntityClass());
 
@@ -184,7 +196,7 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                 } else if (config.getType() == FileStorageOption.Azure) {
                     createFileStorageServiceAzure(beanDefinition, idService, config);
                 } else if (config.getType() == FileStorageOption.HDFS) {
-                    createFileStorageServiceHdfs(beanDefinition, idService, config);
+                    createFileStorageServiceHdfs(beanDefinition, idService, config, key);
                 } else {
                     throw new IllegalStateException("Not configured to create storage of this type: " + config.getType());
                 }
@@ -198,6 +210,7 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                         config.getBeanQualifier()
                 );
 
+                beanDefinition.setAttribute(INSTANCE_ATTRIBUTE, key);
                 beanDefinition.addQualifier(new AutowireCandidateQualifier(config.getBeanQualifier()));
                 registry.registerBeanDefinition(config.getBeanQualifier(), beanDefinition);
             } catch (InstantiationException | IllegalAccessException | InvocationTargetException |
@@ -208,54 +221,47 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
     }
 
     /**
-     * Conditionally wraps a file storage service with encryption capabilities based on the provided configuration.
+     * Builds the cryptor for an instance when encryption is enabled, checking the encryption settings.
      * <p>
-     * If encryption is enabled and valid, it returns an {@link EncryptingFileStorageServiceWrapper} using
-     * the AES/GCM chunked algorithm. If encryption is disabled, the original service is returned.
+     * Keys come from {@code encryption.keys.<keyId>} and from {@code encryption.base64-key} (stored under
+     * {@code encryption.key-id}). New files are encrypted with the key named by {@code encryption.key-id}; every
+     * configured key can decrypt.
      *
-     * @param <T>     The type of file metadata handled by the service
-     * @param service The base storage service to potentially wrap
-     * @param props   The storage configuration containing encryption settings
-     * @return An encrypted wrapper if enabled; otherwise, the original service
-     * @throws IllegalArgumentException if the algorithm is unsupported, the key is missing, or chunk size is invalid
+     * @param props The storage configuration containing encryption settings
+     * @return the cryptor, or null when encryption is disabled
+     * @throws IllegalArgumentException if the algorithm is unsupported, no key is configured, the key id is not one
+     *                                  of the configured keys, or chunk size is invalid
      */
-    private <T> FileStorageService<T> maybeWrapWithEncryption(
-            final FileStorageService<T> service,
-            final FileStorageProperties.FileStorageConfig props
-    ) {
+    private FileStorageCryptor buildCryptor(final FileStorageProperties.FileStorageConfig props) {
         final FileStorageProperties.EncryptionProperties encryption = props.getEncryption();
         if (encryption == null || !encryption.isEnabled()) {
-            return service;
+            return null;
         }
 
         final String algorithm = encryption.getAlgorithm();
         if (!"AES_GCM_CHUNKED".equalsIgnoreCase(algorithm)) {
             throw new IllegalArgumentException("Unsupported encryption algorithm: " + algorithm);
         }
-        if (isEmpty(encryption.getBase64Key())) {
-            throw new IllegalArgumentException("Encryption is enabled but base64Key is not configured");
-        }
         if (encryption.getChunkSize() <= 0) {
             throw new IllegalArgumentException("Encryption chunkSize must be > 0");
         }
 
-        final FileStorageCryptor cryptor = new AesGcmChunkedFileStorageCryptor(
-                encryption.getKeyId(),
-                encryption.getBase64Key()
-        );
-
-        return new EncryptingFileStorageServiceWrapper<>(service, cryptor, encryption.getChunkSize());
-    }
-
-    /**
-     * Wraps a file storage service with a logging layer to track storage operations.
-     *
-     * @param <T>     The type of file metadata handled by the service
-     * @param service The base storage service to wrap
-     * @return A new {@link LoggingFileStorageServiceWrapper} decorating the original service
-     */
-    private <T> FileStorageService<T> wrapWithLogging(final FileStorageService<T> service) {
-        return new LoggingFileStorageServiceWrapper<>(service);
+        final Map<String, SecretKey> keys = new HashMap<>();
+        if (encryption.getKeys() != null) {
+            encryption.getKeys().forEach((keyId, base64Key) ->
+                    keys.put(keyId, AesGcmChunkedFileStorageCryptor.decodeAesKey(base64Key)));
+        }
+        if (!isEmpty(encryption.getBase64Key())) {
+            keys.putIfAbsent(encryption.getKeyId(), AesGcmChunkedFileStorageCryptor.decodeAesKey(encryption.getBase64Key()));
+        }
+        if (keys.isEmpty()) {
+            throw new IllegalArgumentException("Encryption is enabled but no key is configured: set base64-key or keys.<key-id>");
+        }
+        if (!keys.containsKey(encryption.getKeyId())) {
+            throw new IllegalArgumentException("Encryption key-id '" + encryption.getKeyId()
+                    + "' is not one of the configured keys " + keys.keySet());
+        }
+        return new AesGcmChunkedFileStorageCryptor(encryption.getKeyId(), keys);
     }
 
     /**
@@ -265,16 +271,13 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                                                   final Class<?> idService,
                                                   final FileStorageProperties.FileStorageConfig config) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
         beanDefinition.setBeanClass(InMemoryFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new InMemoryFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance()
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new InMemoryFileStorageServiceImpl<>(ids, config.isAllowDeleteAll()));
     }
 
     /**
      * Generates file storage service for System based on provided config and idService
      */
-    @VisibleForTesting
     protected void createFileStorageServiceSystem(final GenericBeanDefinition beanDefinition,
                                                   final Class<?> idService,
                                                   final FileStorageProperties.FileStorageConfig config,
@@ -284,56 +287,63 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "system.root-location");
         }
         beanDefinition.setBeanClass(SystemFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new SystemFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
-                Path.of(config.getSystem().getRootLocation())
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new SystemFileStorageServiceImpl<>(
+                ids,
+                Path.of(config.getSystem().getRootLocation()),
+                config.isAllowDeleteAll()
+        ));
     }
 
     /**
      * Generates file storage service for SFTP based on provided config and idService
      */
-    @VisibleForTesting
     protected void createFileStorageServiceSftp(final GenericBeanDefinition beanDefinition,
                                                 final Class<?> idService,
                                                 final FileStorageProperties.FileStorageConfig config,
                                                 final String key) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
-        if (isEmpty(config.getSftp().getRemoteHost())) {
+        final FileStorageProperties.SftpFileStorageProperties sftp = config.getSftp();
+        if (isEmpty(sftp.getRemoteHost())) {
             throw new IllegalStateException("Missing configuration for sftp remote host: " +
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.remote-host");
-        } else if (config.getSftp().getRemotePort() <= 0) {
+        } else if (sftp.getRemotePort() <= 0) {
             throw new IllegalStateException("Missing configuration for sftp remote port: " +
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.remote-port");
-        } else if (isEmpty(config.getSftp().getUsername())) {
+        } else if (isEmpty(sftp.getUsername())) {
             throw new IllegalStateException("Missing configuration for sftp username: " +
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.username");
-        } else if (isEmpty(config.getSftp().getPassword()) && isEmpty(config.getSftp().getPrivateKeyPath())) {
+        } else if (isEmpty(sftp.getPassword()) && isEmpty(sftp.getPrivateKeyPath())) {
             throw new IllegalStateException("Missing configuration for sftp password or private key: " +
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.password/private-key-path");
-        } else if (isEmpty(config.getSftp().getRootDirectory())) {
+        } else if (isEmpty(sftp.getRootDirectory())) {
             throw new IllegalStateException("Missing configuration for sftp root directory: " +
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.root-directory");
+        } else if (sftp.getConnectTimeout() == null || sftp.getConnectTimeout().isNegative()
+                || sftp.getConnectTimeout().isZero() || sftp.getConnectTimeout().toMillis() > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Invalid configuration for sftp connect timeout: " +
+                    PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "sftp.connect-timeout");
         }
         beanDefinition.setBeanClass(SftpFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new SftpFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
-                config.getSftp().getRemoteHost(),
-                config.getSftp().getRemotePort(),
-                config.getSftp().getUsername(),
-                config.getSftp().getPassword(),
-                config.getSftp().getPrivateKeyPath(),
-                config.getSftp().getPassphrase(),
-                config.getSftp().getRootDirectory(),
-                config.getSftp().getConfigProperties()
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new SftpFileStorageServiceImpl<>(
+                ids,
+                sftp.getRemoteHost(),
+                sftp.getRemotePort(),
+                sftp.getUsername(),
+                sftp.getPassword(),
+                sftp.getPrivateKeyPath(),
+                sftp.getPassphrase(),
+                sftp.getRootDirectory(),
+                sftp.getConfigProperties(),
+                sftp.getKnownHostsPath(),
+                (int) sftp.getConnectTimeout().toMillis(),
+                config.isAllowDeleteAll()
+        ));
     }
 
     /**
      * Generates file storage service for S3 based on provided config and idService
      */
-    @VisibleForTesting
     protected void createFileStorageServiceS3(final GenericBeanDefinition beanDefinition,
                                               final Class<?> idService,
                                               final FileStorageProperties.FileStorageConfig config,
@@ -343,18 +353,18 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "s3.bucket-name");
         }
         beanDefinition.setBeanClass(S3FileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new S3FileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new S3FileStorageServiceImpl<>(
+                ids,
                 context.getBean(S3Client.class),
-                config.getS3().getBucketName()
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+                config.getS3().getBucketName(),
+                config.isAllowDeleteAll()
+        ));
     }
 
     /**
      * Generates file storage service for GCS based on provided config and idService
      */
-    @VisibleForTesting
     protected void createFileStorageServiceGcs(final GenericBeanDefinition beanDefinition,
                                                final Class<?> idService,
                                                final FileStorageProperties.FileStorageConfig config,
@@ -364,12 +374,13 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                     PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "gcs.bucket-name");
         }
         beanDefinition.setBeanClass(GcsFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new GcsFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new GcsFileStorageServiceImpl<>(
+                ids,
                 context.getBean(Storage.class),
-                config.getGcs().getBucketName()
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+                config.getGcs().getBucketName(),
+                config.isAllowDeleteAll()
+        ));
     }
 
     /**
@@ -379,25 +390,47 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
                                                final Class<?> idService,
                                                final FileStorageProperties.FileStorageConfig config) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
         beanDefinition.setBeanClass(AzureFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new AzureFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
-                context.getBean(BlobContainerClient.class)
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new AzureFileStorageServiceImpl<>(
+                ids,
+                context.getBean(BlobContainerClient.class),
+                config.isAllowDeleteAll()
+        ));
     }
 
     /**
      * Generates file storage service for HDFS based on provided config and idService
      */
-    private void createFileStorageServiceHdfs(final GenericBeanDefinition beanDefinition,
-                                              final Class<?> idService,
-                                              final FileStorageProperties.FileStorageConfig config) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
+    protected void createFileStorageServiceHdfs(final GenericBeanDefinition beanDefinition,
+                                                final Class<?> idService,
+                                                final FileStorageProperties.FileStorageConfig config,
+                                                final String key) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
+        if (isEmpty(config.getHdfs().getRootPath())) {
+            throw new IllegalStateException("Missing configuration for HDFS root path: " +
+                    PREFIX + PROPERTY_NAME_PORTION.formatted(key) + "hdfs.root-path");
+        }
         beanDefinition.setBeanClass(HdfsFileStorageServiceImpl.class);
-        final FileStorageService<?> srv = new HdfsFileStorageServiceImpl<>(
-                (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance(),
-                context.getBean(FileSystem.class)
-        );
-        beanDefinition.setInstanceSupplier(() -> wrap(srv, config));
+        final FileStorageIdService<?> ids = newIdService(idService);
+        setInstanceSupplier(beanDefinition, config, () -> new HdfsFileStorageServiceImpl<>(
+                ids,
+                context.getBean(FileSystem.class),
+                config.getHdfs().getRootPath(),
+                config.isAllowDeleteAll()
+        ));
+    }
+
+    private static FileStorageIdService<?> newIdService(final Class<?> idService) throws NoSuchMethodException, InvocationTargetException, InstantiationException, IllegalAccessException {
+        return (FileStorageIdService<?>) idService.getDeclaredConstructor().newInstance();
+    }
+
+    /**
+     * Checks the encryption settings now and builds the service and its wrappers when the bean is created
+     */
+    private void setInstanceSupplier(final GenericBeanDefinition beanDefinition,
+                                     final FileStorageProperties.FileStorageConfig config,
+                                     final Supplier<FileStorageService<?>> serviceSupplier) {
+        final FileStorageCryptor cryptor = buildCryptor(config);
+        beanDefinition.setInstanceSupplier(() -> wrap(serviceSupplier.get(), cryptor, config));
     }
 
     /**
@@ -406,16 +439,22 @@ public class FileStorageBeanRegistryConfiguration implements BeanDefinitionRegis
      * in the storage configuration. Custom wrappers must provide a constructor that accepts
      * a single {@code FileStorageService} argument.
      *
-     * @param srv    The base {@code FileStorageService} to be wrapped.
-     * @param config The configuration containing encryption settings and custom wrapper class names.
+     * @param srv     The base {@code FileStorageService} to be wrapped.
+     * @param cryptor The cryptor when encryption is enabled, otherwise null.
+     * @param config  The configuration containing custom wrapper class names.
      * @return A decorated {@code FileStorageService} with all requested layers applied.
      * @throws RuntimeException if a custom wrapper class cannot be instantiated or found.
      */
+    @SuppressWarnings({"rawtypes", "unchecked"})
     private FileStorageService<?> wrap(final FileStorageService<?> srv,
+                                       final FileStorageCryptor cryptor,
                                        final FileStorageProperties.FileStorageConfig config) {
-        FileStorageService<?> decoratedSrv = maybeWrapWithEncryption(srv, config);
-        decoratedSrv = wrapWithLogging(decoratedSrv);
-        if (isNotEmpty(config.getCustomWrappers())) {
+        FileStorageService<?> decoratedSrv = srv;
+        if (cryptor != null) {
+            decoratedSrv = new EncryptingFileStorageServiceWrapper(srv, cryptor, config.getEncryption().getChunkSize());
+        }
+        decoratedSrv = new LoggingFileStorageServiceWrapper<>(decoratedSrv);
+        if (config.getCustomWrappers() != null) {
             for (final String className : config.getCustomWrappers()) {
                 try {
                     final Class<?> clazz = Class.forName(className);

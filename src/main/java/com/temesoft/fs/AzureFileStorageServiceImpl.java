@@ -20,15 +20,31 @@ public class AzureFileStorageServiceImpl<T> implements FileStorageService<T> {
 
     private final FileStorageIdService<T> fileStorageIdService;
     private final BlobContainerClient containerClient;
+    private final boolean allowDeleteAll;
 
     /**
      * Constructor taking {@link FileStorageIdService} and {@link BlobContainerClient} as arguments to
-     * set up Azure blob storage
+     * set up Azure blob storage, with {@link #deleteAll()} disabled
      */
     public AzureFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
                                        final BlobContainerClient containerClient) {
+        this(fileStorageIdService, containerClient, false);
+    }
+
+    /**
+     * Constructor taking {@link FileStorageIdService} and {@link BlobContainerClient} as arguments to
+     * set up Azure blob storage; the container is created when missing
+     *
+     * @param fileStorageIdService - id service
+     * @param containerClient      - Azure blob container client
+     * @param allowDeleteAll       - when TRUE, {@link #deleteAll()} is allowed, otherwise it throws
+     */
+    public AzureFileStorageServiceImpl(final FileStorageIdService<T> fileStorageIdService,
+                                       final BlobContainerClient containerClient,
+                                       final boolean allowDeleteAll) {
         this.fileStorageIdService = fileStorageIdService;
         this.containerClient = containerClient;
+        this.allowDeleteAll = allowDeleteAll;
         if (!containerClient.exists()) {
             containerClient.create();
         }
@@ -159,12 +175,18 @@ public class AzureFileStorageServiceImpl<T> implements FileStorageService<T> {
      */
     @Override
     public byte[] getBytes(final T id, final long startPosition, final long endPosition) throws FileStorageException {
+        FileStorageSupport.checkRange(id, startPosition, endPosition);
         try {
             if (doesNotExist(id)) {
                 throw new FileNotFoundException("File not found");
             }
+            if (startPosition == endPosition) {
+                return new byte[0];
+            }
             final BlobClient blobClient = containerClient.getBlobClient(fileStorageIdService.fromId(id).generatePath());
-            final BlobRange blobRange = new BlobRange(startPosition, endPosition - startPosition);
+            final long end = FileStorageSupport.clampRangeEnd(startPosition, endPosition,
+                    blobClient.getProperties().getBlobSize());
+            final BlobRange blobRange = new BlobRange(startPosition, end - startPosition);
             final BlobInputStreamOptions options = new BlobInputStreamOptions().setRange(blobRange);
             try (InputStream inputStream = blobClient.openInputStream(options)) {
                 final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
@@ -202,14 +224,15 @@ public class AzureFileStorageServiceImpl<T> implements FileStorageService<T> {
     }
 
     /**
-     * Deletes all available files
+     * Deletes all blobs in the container; the container itself is kept
      *
-     * @throws FileStorageException - when unable to delete all files
+     * @throws FileStorageException - when deleteAll() is not allowed for this instance or unable to delete all files
      */
     @Override
     public void deleteAll() throws FileStorageException {
+        FileStorageSupport.checkDeleteAllAllowed(allowDeleteAll);
         try {
-            containerClient.delete();
+            containerClient.listBlobs().forEach(item -> containerClient.getBlobClient(item.getName()).delete());
         } catch (Exception e) {
             throw new FileStorageException("Unable to delete all available files", e);
         }

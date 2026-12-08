@@ -1,5 +1,6 @@
 package com.temesoft.fs;
 
+import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobServiceClient;
 import com.azure.storage.blob.BlobServiceClientBuilder;
 import org.apache.commons.io.IOUtils;
@@ -38,6 +39,7 @@ public class AzureFileStorageServiceImplTest {
             .withExposedPorts(10000);
 
     private static FileStorageService<UUID> fileStorageService;
+    private static BlobContainerClient containerClient;
 
     @BeforeAll
     public static void setup() {
@@ -54,9 +56,11 @@ public class AzureFileStorageServiceImplTest {
                 .connectionString(connectionString)
                 .buildClient();
 
+        containerClient = blobServiceClient.getBlobContainerClient(CONTAINER_NAME);
         fileStorageService = new LoggingFileStorageServiceWrapper<>(new AzureFileStorageServiceImpl<>(
                 UUIDFileStorageId::new,
-                blobServiceClient.getBlobContainerClient(CONTAINER_NAME)
+                containerClient,
+                true
         ));
     }
 
@@ -122,5 +126,26 @@ public class AzureFileStorageServiceImplTest {
                 .isInstanceOf(FileStorageException.class)
                 .hasMessage("Unable to delete file with ID: %s", FILE_ID)
                 .hasRootCauseMessage("File not found");
+    }
+
+    @Test
+    public void testGetBytesRange_ClampsToEndAndRejectsInvalidRanges() {
+        FileStorageContract.assertRangeContract(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testCreateFromStream_AlwaysClosesStream() {
+        FileStorageContract.assertCreateClosesStream(fileStorageService, UUID.randomUUID());
+    }
+
+    @Test
+    public void testDeleteAll_KeepsContainer() {
+        FileStorageContract.assertDeleteAllKeepsStorage(fileStorageService, UUID.randomUUID(), UUID.randomUUID());
+        assertThat(containerClient.exists()).isTrue();
+    }
+
+    @Test
+    public void testDeleteAll_DisabledByDefault() {
+        FileStorageContract.assertDeleteAllDisabled(new AzureFileStorageServiceImpl<>(UUIDFileStorageId::new, containerClient));
     }
 }
